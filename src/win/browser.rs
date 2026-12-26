@@ -34,9 +34,12 @@ impl Target {
         let kind = class(hwnd);
         match path.rsplit('\\').next().unwrap_or("") {
             "firefox.exe" => kind == "MozillaWindowClass",
-            "chrome.exe" | "msedge.exe" | "brave.exe" | "opera.exe" | "browser.exe"
-            | "yandex.exe" => {
+            "chrome.exe" | "msedge.exe" | "brave.exe" | "opera.exe" => {
                 kind.starts_with("Chrome_WidgetWin_")
+            }
+            "browser.exe" | "yandex.exe" => {
+                (kind.starts_with("Chrome_WidgetWin_")
+                    || kind.starts_with("Chrome_Yandex_WidgetWin_"))
                     && (!path.ends_with("\\browser.exe") || path.contains("\\yandex"))
             }
             _ => false,
@@ -220,6 +223,7 @@ fn address_control(id: &str, cls: &str, label: &str, toolbar: bool) -> bool {
                 | "Address and search field"
                 | "Адресная строка"
                 | "Адресная строка и строка поиска"
+                | "Адресная строка и\u{00a0}строка поиска"
                 | "Адресная строка и поиск"
                 | "Строка адреса и поиска"
                 | "Search or enter web address"
@@ -286,7 +290,7 @@ unsafe fn address(target: Target) -> Option<String> {
             }
             // Never descend into page content, tab lists, popup menus or history.
             if level < 14
-                && [
+                && ([
                     UIA_ToolBarControlTypeId,
                     UIA_PaneControlTypeId,
                     UIA_GroupControlTypeId,
@@ -295,6 +299,10 @@ unsafe fn address(target: Target) -> Option<String> {
                     UIA_WindowControlTypeId,
                 ]
                 .contains(&kind)
+                    || (kind == UIA_TextControlTypeId
+                        && el
+                            .CurrentClassName()
+                            .is_ok_and(|cls| cls == "SmartboxButtonView")))
             {
                 let bar = toolbar || kind == UIA_ToolBarControlTypeId;
                 if bar {
