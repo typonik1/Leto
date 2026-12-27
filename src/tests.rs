@@ -673,7 +673,7 @@ fn site_edits_are_atomic_and_compatible() {
 /// listeners. Resolve test names inside sing-box without using public DNS.
 #[test]
 #[ignore = "LETO_CORE: only local listeners"]
-fn site_changes_route_exact_domain_only() {
+fn personal_domain_routes_include_only_its_subdomains() {
     use crate::{
         checks::Gateway,
         policy::{Metadata, Mode, Settings},
@@ -698,24 +698,31 @@ fn site_changes_route_exact_domain_only() {
         direct_hosts: vec![],
         ..Default::default()
     };
-    let added = initial.edit_host(host, false, true).unwrap();
-    let removed = added.edit_host(host, true, false).unwrap();
+    let saved = "www.app.example.org";
+    let added = initial.edit_host(saved, false, true).unwrap();
+    let removed = added.edit_host(saved, true, false).unwrap();
+    let priority = Settings {
+        routes: true,
+        ..added.clone()
+    };
+    let meta = Metadata {
+        routing: STANDARD.encode(r#"{"ProxySites":["domain:example.org"]}"#),
+        ..Default::default()
+    };
     for (opts, domain, want_direct) in [
         (&initial, host, false),
         (&added, host, true),
+        (&added, saved, true),
+        (&added, "cdn.app.example.org", true),
+        (&priority, "api.app.example.org", true),
+        (&added, "notapp.example.org", false),
         (&added, "example.org", false),
         (&added, "other.example.org", false),
         (&removed, host, false),
+        (&removed, "cdn.app.example.org", false),
     ] {
         let out = json!({"type":"socks","server":"127.0.0.1","server_port":proxy.local_addr().unwrap().port()});
-        let mut cfg = config(
-            &out,
-            &[],
-            opts,
-            &Metadata::default(),
-            &Gateway::new().unwrap(),
-        )
-        .unwrap();
+        let mut cfg = config(&out, &[], opts, &meta, &Gateway::new().unwrap()).unwrap();
         let addr = bind().local_addr().unwrap();
         cfg["inbounds"][0]["listen_port"] = json!(addr.port());
         cfg["dns"]["servers"] =

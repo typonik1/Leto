@@ -74,8 +74,21 @@ GPL-3.txt, каталог rules, README.txt и THIRD-PARTY.txt. Сверьте �
 файлов полезной нагрузки до упаковки. В исходники ядра не включены.
 
 Выполняйте интеграционные тесты из папки с rules. Тест
-site_changes_route_exact_domain_only запускает sing-box с локальными
-слушателями и встроенным статическим DNS. Тест native_menu_never_offers_blind_edits
+personal_domain_routes_include_only_its_subdomains запускает sing-box с локальными
+слушателями и статическим DNS. Проверяет www., поддомены, соседние и родительские
+домены, приоритет личного списка над подпиской и удаление записи.
+verify_desktop_modes проверяет шесть конфигураций через sing-box check без запуска TUN:
+
+    cargo test --locked -- --ignored --exact tests::verify_desktop_modes
+
+В TUN проверьте reverse_mapping и таймаут sniff: 300 мс с доменными правилами,
+100 мс для одного DNS. Добавьте www.app.example.org: перед правилами RU должны
+стоять пустой NOERROR для AAAA/HTTPS и локальный DNS для остальных запросов
+по domain_suffix app.example.org. Проверьте этот домен и cdn.app.example.org,
+затем example.org и other.example.org как контроль. После отключения личного
+списка его маршруты и оба DNS-правила должны исчезнуть.
+
+Тест native_menu_never_offers_blind_edits
 создаёт и уничтожает 1000 нативных меню с разными состояниями списка.
 
 При проверке UI Automation в отдельной Windows 10/11 используйте тестовый

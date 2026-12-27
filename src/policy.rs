@@ -475,11 +475,11 @@ pub fn build(
     if opts.mode.tun() {
         cfg["inbounds"] = json!([{"type":"tun","tag":"desktop","interface_name":"Leto","address":["172.29.244.1/30","fd68:bf19:ce40::1/126"],
             "mtu":if opts.jumbo{9000}else{1500},"auto_route":true,"strict_route":true,"stack":"system","dns_mode":"hijack"}]);
-        cfg["dns"] = json!({"servers":[{"type":"https","tag":"remote","server":"1.1.1.1","detour":"proxy"},{"type":"local","tag":"local"}],"final":"remote"});
+        cfg["dns"] = json!({"servers":[{"type":"https","tag":"remote","server":"1.1.1.1","detour":"proxy"},{"type":"local","tag":"local"}],"final":"remote","reverse_mapping":true});
         cfg["route"]["auto_detect_interface"] = json!(true);
         if opts.ru || opts.routes || opts.personal {
             rules.push(
-                json!({"action":"sniff","sniffer":["dns","tls","http","quic"],"timeout":"100ms"}),
+                json!({"action":"sniff","sniffer":["dns","tls","http","quic"],"timeout":"300ms"}),
             );
         } else {
             rules.push(json!({"port":53,"action":"sniff","sniffer":["dns"],"timeout":"100ms"}));
@@ -497,6 +497,27 @@ pub fn build(
     }
     if opts.lan {
         rules.push(json!({"ip_is_private":true,"action":"route","outbound":"direct"}))
+    }
+    let mut dns_rules = Vec::new();
+    if opts.personal {
+        // Keep saved hosts intact; never turn www.tld into a TLD-wide bypass.
+        let suffixes: Vec<_> = opts
+            .direct_hosts
+            .iter()
+            .map(|host| {
+                host.strip_prefix("www.")
+                    .filter(|rest| rest.contains('.'))
+                    .unwrap_or(host)
+            })
+            .collect();
+        if opts.mode.tun() {
+            dns_rules.push(
+                json!({"domain_suffix":suffixes,"query_type":["AAAA","HTTPS"],
+                "action":"predefined","rcode":"NOERROR"}),
+            );
+            dns_rules.push(json!({"domain_suffix":suffixes,"action":"route","server":"local"}));
+        }
+        rules.push(json!({"domain_suffix":suffixes,"action":"route","outbound":"direct"}));
     }
     let mut imported = if opts.routes {
         routing(&meta.routing)
@@ -523,28 +544,19 @@ pub fn build(
             // the remote DoH over the proxy they would get addresses picked for the
             // foreign exit node (geo-DNS/CDN, geo-fenced or blocked edges), which
             // then fail when dialled directly from Russia.
-            cfg["dns"]["rules"] = json!([
-                {"rule_set":"geosite-category-ru","action":"route","server":"local"},
-                {"domain_suffix":["ru","xn--p1ai","su"],"action":"route","server":"local"}
-            ]);
+            dns_rules
+                .push(json!({"rule_set":"geosite-category-ru","action":"route","server":"local"}));
+            dns_rules.push(
+                json!({"domain_suffix":["ru","xn--p1ai","su"],"action":"route","server":"local"}),
+            );
         }
         rules.push(json!({"rule_set":["geoip-ru","geosite-category-ru"],"action":"route","outbound":"direct"}));
         rules.push(
             json!({"domain_suffix":["ru","xn--p1ai","su"],"action":"route","outbound":"direct"}),
         );
     }
-    if opts.personal {
-        // Exact hosts only: adding one service does not bypass its siblings.
-        if opts.mode.tun() {
-            if cfg["dns"]["rules"].is_null() {
-                cfg["dns"]["rules"] = json!([]);
-            }
-            cfg["dns"]["rules"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!({"domain":opts.direct_hosts,"action":"route","server":"local"}));
-        }
-        rules.push(json!({"domain":opts.direct_hosts,"action":"route","outbound":"direct"}));
+    if !dns_rules.is_empty() {
+        cfg["dns"]["rules"] = Value::Array(dns_rules);
     }
     cfg["route"]["rules"] = json!(rules);
     if opts.dns_cache {
@@ -600,7 +612,7 @@ mod tests {
         assert!(c.get("experimental").is_none());
     }
     #[test]
-    fn personal_routes_are_opt_in_and_exact() {
+    fn personal_routes_are_opt_in_and_scoped() {
         let gate = Gateway::new().unwrap();
         let mut s: Settings = serde_json::from_str("{}").unwrap();
         let urls="[https://vverh-app.er.ru/](https://vverh-app.er.ru/)\u{a0}https://ideputat.er.ru/\nHTTPS://IDEPUTAT.ER.RU/path?key=abc";
@@ -626,20 +638,80 @@ mod tests {
             )
             .unwrap()
         };
-        assert!(!make(&s).to_string().contains("er.ru"));
+        let off = make(&s);
+        assert!(!off.to_string().contains("er.ru"));
+        assert!(off["dns"].get("rules").is_none());
+        assert_eq!(off["dns"]["reverse_mapping"], true);
+        assert_eq!(off["route"]["rules"][2]["timeout"], "100ms");
         s.personal = true;
+        s.direct_hosts =
+            parse_hosts("HTTPS://WWW.Example.com/path app.example.org www.test").unwrap();
+        let suffixes = json!(["example.com", "app.example.org", "www.test"]);
         let c = make(&s);
         let last = c["route"]["rules"].as_array().unwrap().last().unwrap();
-        assert_eq!(last["domain"], json!(s.direct_hosts));
-        assert_eq!(last["outbound"], "direct");
+        assert_eq!(
+            last,
+            &json!({"domain_suffix":suffixes,"action":"route","outbound":"direct"})
+        );
+        assert_eq!(c["route"]["rules"][2]["timeout"], "300ms");
         assert!(c["route"]["rule_set"].is_null());
-        assert_eq!(c["dns"]["rules"][0]["domain"], last["domain"]);
-        assert_eq!(c["dns"]["rules"][0]["server"], "local");
+        let dns = &c["dns"]["rules"];
+        assert_eq!(
+            dns,
+            &json!([
+                {"domain_suffix":suffixes,"query_type":["AAAA","HTTPS"],"action":"predefined","rcode":"NOERROR"},
+                {"domain_suffix":suffixes,"action":"route","server":"local"}
+            ])
+        );
         s.ru = true;
-        assert_eq!(make(&s)["dns"]["rules"].as_array().unwrap().len(), 3);
-        s.mode = Mode::Manual;
-        s.ru = false;
-        assert!(make(&s)["dns"]["rules"].is_null());
+        let ru = make(&s);
+        let rules = ru["dns"]["rules"].as_array().unwrap();
+        assert_eq!(&rules[..2], dns.as_array().unwrap());
+        assert_eq!(rules[2]["rule_set"], "geosite-category-ru");
+        assert_eq!(rules.len(), 4);
+        for mode in [Mode::Manual, Mode::System] {
+            s.mode = mode;
+            s.ru = false;
+            let proxy = make(&s);
+            assert!(proxy["dns"].get("rules").is_none());
+            assert!(proxy["dns"].get("reverse_mapping").is_none());
+            assert_eq!(
+                proxy["route"]["rules"].as_array().unwrap().last(),
+                Some(last)
+            );
+        }
+    }
+    #[test]
+    fn personal_routes_precede_subscription_rules() {
+        let s = Settings {
+            personal: true,
+            direct_hosts: vec!["www.app.example.org".into()],
+            routes: true,
+            ..Default::default()
+        };
+        let meta = Metadata {
+            routing: STANDARD.encode(
+                r#"{"BlockSites":["full:app.example.org"],"ProxySites":["domain:example.org"]}"#,
+            ),
+            ..Default::default()
+        };
+        let c = build(
+            &json!({"type":"socks"}),
+            &[],
+            &s,
+            &meta,
+            &Gateway::new().unwrap(),
+        )
+        .unwrap();
+        let rules = c["route"]["rules"].as_array().unwrap();
+        let i = rules
+            .iter()
+            .position(|r| r["domain_suffix"] == json!(["app.example.org"]))
+            .unwrap();
+        assert_eq!(rules[i - 1]["ip_is_private"], true);
+        assert_eq!(rules[i]["outbound"], "direct");
+        assert_eq!(rules[i + 1]["action"], "reject");
+        assert_eq!(rules[i + 2]["outbound"], "proxy");
     }
     #[test]
     fn russian_sites_resolve_locally() {
